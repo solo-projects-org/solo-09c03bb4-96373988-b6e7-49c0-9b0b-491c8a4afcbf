@@ -60,17 +60,41 @@
     {% endif %}
   </section>
 
-  <section class="card">
-    <h2>🗄 已生效读数（按自然月）</h2>
+  <section class="card" id="months">
+    <h2>🗄 已生效读数（按自然月）· 月概览快读</h2>
     {% if months %}
+      {% set incomplete_months = months | selectattr('missing_meter_count', '>', 0) | list %}
+      {% if incomplete_months %}
+        <div class="completeness-banner" role="status">
+          <b>🔎 还有月份没抄齐：</b>
+          {% for m in incomplete_months %}
+            <span class="completeness-item">
+              <a href="{{ url_for('main.trial', month=m.month) }}"><b>{{ m.month }}</b></a>
+              有 <b class="text-warn">{{ m.missing_meter_count }}</b> 块表缺报
+              {% if m.missing_meters %}
+                （{% for mm in m.missing_meters %}<code>{{ mm.meter_id }} 缺 {{ mm.missing_hours }}h</code>{% if not loop.last %}、{% endif %}{% endfor %}）
+              {% endif %}
+            </span>
+          {% endfor %}
+        </div>
+      {% else %}
+        <div class="completeness-banner completeness-ok" role="status">
+          ✅ 已有读数的 {{ months|length }} 个月份，所有出现过的表都已抄齐（各月每表应报“当月天数 × 24”个整点小时，例如 2026-11 为 720）。
+        </div>
+      {% endif %}
+
       <div class="table-wrap">
         <table class="data-table">
           <thead>
-            <tr><th>月份</th><th class="num">表数</th><th class="num">读数行</th><th class="num">完整表</th><th class="num">缺报表</th><th></th></tr>
+            <tr>
+              <th>月份</th><th class="num">表数</th><th class="num">读数行</th>
+              <th class="num">完整表</th><th class="num">缺报表</th>
+              <th>快读汇总</th><th style="width:230px">操作</th>
+            </tr>
           </thead>
           <tbody>
             {% for m in months %}
-              <tr>
+              <tr class="{{ 'row-missing-month' if m.missing_meter_count > 0 else '' }}">
                 <td><b>{{ m.month }}</b></td>
                 <td class="num">{{ m.meter_count }}</td>
                 <td class="num">{{ m.reading_count }}</td>
@@ -82,13 +106,51 @@
                     <span class="badge badge-muted">0</span>
                   {% endif %}
                 </td>
-                <td><a class="btn btn-primary btn-sm" href="{{ url_for('main.trial', month=m.month) }}">去试算 →</a></td>
+                <td class="summary-cell">
+                  {% if m._state == 'ready' and m._fast %}
+                    <span class="badge badge-ok">⚡ 快读已建</span>
+                    <div class="summary-meta">建成 {{ m._built_at or '—' }}</div>
+                    <div class="summary-meta">随批次更新至 {{ m._updated_at or '—' }}</div>
+                  {% elif m._state == 'failed' %}
+                    <span class="badge badge-danger">构建失败</span>
+                    <div class="summary-error" title="{{ m._error }}">{{ m._error or '未知错误' }}</div>
+                    <div class="summary-meta">已尝试 {{ m._build_attempts }} 次 · 仍按明细出数</div>
+                  {% elif m._state == 'stale' %}
+                    <span class="badge badge-warn">汇总过期</span>
+                    <div class="summary-meta">与读数不一致，暂按明细出数，请重建</div>
+                  {% else %}
+                    <span class="badge badge-muted">按明细实时统计</span>
+                    <div class="summary-meta">未建汇总，每次打开重读该月小时明细</div>
+                  {% endif %}
+                </td>
+                <td>
+                  <div class="row-actions">
+                    <a class="btn btn-primary btn-sm" href="{{ url_for('main.trial', month=m.month) }}">去试算 →</a>
+                    <form method="post"
+                          action="{{ url_for('main.build_summary_page', month=m.month) }}"
+                          class="inline-build-form"
+                          title="用该月已生效读数建立/重建汇总，无需重传 CSV">
+                      {% if m._state == 'failed' %}
+                        <button class="btn btn-danger-ghost btn-sm" type="submit">↻ 重试建汇总</button>
+                      {% elif m._state == 'ready' and m._fast %}
+                        <button class="btn btn-ghost btn-sm" type="submit">↻ 重建</button>
+                      {% else %}
+                        <button class="btn btn-ghost btn-sm" type="submit">⚡ 建月汇总</button>
+                      {% endif %}
+                    </form>
+                  </div>
+                </td>
               </tr>
             {% endfor %}
           </tbody>
         </table>
       </div>
-      <p class="hint">完整 = 该月全部 {{ months[0].expected_hours }} 个整点小时都有读数；缺报表只统计漏报小时数，不参与费用试算。</p>
+      <p class="hint">
+        统计口径与原来一致：完整 = 该月每块表都报齐当月全部整点小时（天数 × 24，2026-11 为 720）；
+        缺报表只统计漏报小时数，不参与费用试算。对已有读数的月份点“⚡ 建月汇总”后，首页与 <code>/api/months</code>
+        直接读 SQLite 汇总，不再扫描该月小时明细（重启后依然有效）；此后每次补报/更正都与读数在<strong>同一事务</strong>内刷新汇总，
+        整批退回或写入失败时汇总不变。未建、失败或过期的月份仍按明细实时出数，可随时重试。
+      </p>
     {% else %}
       <div class="empty-state">
         <div class="empty-icon">📂</div>

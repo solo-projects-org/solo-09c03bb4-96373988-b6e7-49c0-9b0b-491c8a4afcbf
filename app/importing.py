@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import BinaryIO, Iterable
 
 from .config import BEIJING_TZ, MONTH_RE
+from .summaries import refresh_ready_summary
 
 # ---------------------------------------------------------------------------
 # Header mapping (tolerant of the common Chinese / English spellings)
@@ -299,6 +300,12 @@ def commit_batch(conn: sqlite3.Connection, batch: ParsedBatch, now_text: str) ->
                     updated += 1
                 else:
                     unchanged += 1
+
+            # If this month already has a built fast-read summary, refresh it
+            # from the SAME transaction snapshot (which includes the upserts
+            # above).  The summary update commits together with the readings
+            # and the batch audit; any failure rolls all of them back.
+            refresh_ready_summary(conn, batch.month, now_text)
 
             conn.execute(
                 """

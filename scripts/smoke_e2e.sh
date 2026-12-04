@@ -202,6 +202,87 @@ print("  PASS: recompute with new prices from same snapshot")
 PY
 [ $? -eq 0 ] && ok "price recompute" || bad "price recompute"
 
+section "14. monthly summary fast path (build / api fields / home badge / persist)"
+# By now 2026-11 has the main sample + correction + supplement: 5040 rows,
+# all 7 meters complete. Build the materialised overview from existing rows
+# (no CSV re-upload).
+code=$(curl -s -o "$TMP/sumbuild.json" -w "%{http_code}" \
+  -X POST "$BASE/api/months/2026-11/summary/build")
+echo "  build HTTP $code body=$(cat "$TMP/sumbuild.json" | head -c 300)"
+[ "$code" = "200" ] && ok "summary build API 200" || bad "summary build API"
+python3 - "$TMP/sumbuild.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding='utf-8'))
+assert d.get('ok') is True, d
+s = d['summary']
+print(f"  summary: rows={s['reading_count']} meters={s['meter_count']} "
+      f"complete={s['complete_meter_count']} missing={s['missing_meter_count']} "
+      f"attempts={s['build_attempts']}")
+assert s['reading_count'] == 5040 and s['meter_count'] == 7
+assert s['complete_meter_count'] == 7 and s['missing_meter_count'] == 0
+print("  PASS: build returns the canonical overview statistics")
+PY
+[ $? -eq 0 ] && ok "build statistics contract" || bad "build statistics contract"
+
+curl -s "$BASE/api/months" -o "$TMP/months.json"
+python3 - "$TMP/months.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding='utf-8'))
+m = next(x for x in d['months'] if x['month'] == '2026-11')
+expected = {"month", "meter_count", "reading_count", "expected_hours",
+            "complete_meter_count", "missing_meter_count", "last_update"}
+assert set(m.keys()) == expected, set(m.keys()) ^ expected
+assert m['reading_count'] == 5040 and m['complete_meter_count'] == 7
+assert m['missing_meter_count'] == 0 and m['expected_hours'] == 720
+print(f"  /api/months exact fields; 2026-11 -> {m}")
+print("  PASS: /api/months keeps original fields and fast-path numbers")
+PY
+[ $? -eq 0 ] && ok "api/months field contract" || bad "api/months field contract"
+
+curl -s "$BASE/" -o "$TMP/home_summary.html"
+grep -q "快读已建" "$TMP/home_summary.html" && ok "home renders fast-read badge" || bad "fast badge"
+grep -q "↻ 重建" "$TMP/home_summary.html" && ok "home offers rebuild" || bad "rebuild button"
+
+python3 - "$DB" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+r = conn.execute(
+    "SELECT status, reading_count, complete_meter_count, missing_meter_count, build_attempts "
+    "FROM month_summaries WHERE month='2026-11'"
+).fetchone()
+print(f"  month_summaries row: {r}")
+assert r == ('ready', 5040, 7, 0, 1), r
+print("  PASS: ready summary persisted in SQLite (survives restart / volume remount)")
+PY
+[ $? -eq 0 ] && ok "summary persisted" || bad "summary persisted"
+
+loc=$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" -X POST \
+  "$BASE/months/2026-11/summary/build")
+echo "  HTML rebuild -> $loc"
+echo "$loc" | grep -q "^302 " && echo "$loc" | grep -q "/#months$" \
+  && ok "HTML build redirects to /#months" || bad "HTML build redirect"
+
+# A correction re-upload is idempotent (all 3 rows unchanged) but the ready
+# summary must still be refreshed inside the batch transaction and stay
+# ready/current; the batch refresh must NOT bump build_attempts (only an
+# explicit build/rebuild does).
+curl -s -o "$TMP/corr2.html" -w "  correction re-upload HTTP %{http_code}\n" \
+  -F "file=@$SAMPLES/correction_2026-11.csv" "$BASE/import"
+python3 - "$DB" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+r = conn.execute(
+    "SELECT status, reading_count, complete_meter_count, build_attempts, updated_at "
+    "FROM month_summaries WHERE month='2026-11'").fetchone()
+print(f"  summary after idempotent correction re-upload: {r}")
+# JSON build -> attempts 1; HTML rebuild above -> attempts 2; batch refresh
+# leaves attempts at 2 and keeps the ready 5040/7 summary.
+assert r == ('ready', 5040, 7, 2, r[4]), r
+assert r[4] and len(r[4]) == 19
+print("  PASS: ready summary stays current and is not rebuilt by an import batch")
+PY
+[ $? -eq 0 ] && ok "summary refresh after batch" || bad "summary refresh after batch"
+
 echo
 echo "=================================================="
 if [ "$FAIL" -eq 0 ]; then echo "SMOKE RESULT: ALL CHECKS PASSED"; else echo "SMOKE RESULT: FAILURES PRESENT"; fi

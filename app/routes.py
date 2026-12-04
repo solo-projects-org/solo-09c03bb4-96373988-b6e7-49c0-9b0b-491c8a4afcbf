@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import csv
 import io
-import json
 from datetime import datetime
 
 from flask import (
@@ -42,9 +41,15 @@ from .pricing import (
     SchemeError,
     compute_trial,
     load_schemes,
-    month_overview,
     scheme_from_form,
     save_schemes,
+)
+from .summaries import (
+    OVERVIEW_FIELDS,
+    SummaryBuildError,
+    build_month_summary,
+    build_overview,
+    month_overview,
 )
 
 bp = Blueprint("main", __name__)
@@ -89,7 +94,7 @@ def healthz():
 @bp.get("/")
 def index():
     conn = get_db()
-    months = month_overview(conn)
+    months = build_overview(conn)
     batches = conn.execute(
         "SELECT * FROM import_batches ORDER BY id DESC LIMIT 12"
     ).fetchall()
@@ -100,6 +105,38 @@ def index():
         import_failed=None,
         form_month="",
     )
+
+
+@bp.post("/months/<month>/summary/build")
+def build_summary_page(month: str):
+    """Explicitly build/retry/rebuild the fast monthly summary (HTML path)."""
+    if not valid_month(month):
+        flash(f"月份参数无效：{month}", "danger")
+        return redirect(url_for("main.index") + "#months")
+    conn = get_db()
+    try:
+        stats = build_month_summary(conn, month, now_beijing_text())
+    except SummaryBuildError as exc:
+        current_app.logger.warning("summary build rejected for %s: %s", month, exc)
+        flash(
+            f"月份 {month} 的汇总未建成：{exc}。该月仍按小时明细出数，可重试。",
+            "danger",
+        )
+    except Exception as exc:  # noqa: BLE001 - surface as a flash, keep the page usable
+        current_app.logger.exception("summary build failed for %s", month)
+        flash(
+            f"月份 {month} 的汇总构建失败：{exc}。该月仍按小时明细出数，可重试。",
+            "danger",
+        )
+    else:
+        flash(
+            f"已建立 {month} 快读汇总：{stats['meter_count']} 块表、"
+            f"{stats['reading_count']} 条小时读数；完整 {stats['complete_meter_count']}、"
+            f"缺报 {stats['missing_meter_count']}。此后首页与 /api/months 直接读汇总，"
+            "补报/更正会与读数在同一事务内整批刷新。",
+            "success",
+        )
+    return redirect(url_for("main.index") + "#months")
 
 
 def _process_upload(upload, month_raw: str | None) -> tuple[int, dict]:
@@ -154,7 +191,7 @@ def import_upload():
         return redirect(url_for("main.trial", month=stats.month))
 
     conn = get_db()
-    months = month_overview(conn)
+    months = build_overview(conn)
     batches = conn.execute(
         "SELECT * FROM import_batches ORDER BY id DESC LIMIT 12"
     ).fetchall()
@@ -355,7 +392,29 @@ def _serialize_result(result) -> dict:
 @bp.get("/api/months")
 def api_months():
     conn = get_db()
+    # Exact original field set / statistics semantics (fast summary or the
+    # detail fallback, both from one committed snapshot).
     return jsonify(months=month_overview(conn))
+
+
+@bp.post("/api/months/<month>/summary/build")
+def api_build_month_summary(month: str):
+    """Build/retry/rebuild the materialised summary for one month."""
+    if not valid_month(month):
+        return jsonify(ok=False, error="month 必须为 YYYY-MM"), 400
+    conn = get_db()
+    try:
+        stats = build_month_summary(conn, month, now_beijing_text())
+    except SummaryBuildError as exc:
+        return jsonify(ok=False, error=str(exc)), 400
+    except Exception as exc:  # noqa: BLE001
+        current_app.logger.exception("API summary build failed for %s", month)
+        return jsonify(ok=False, error=str(exc)), 500
+    summary = {field: stats[field] for field in OVERVIEW_FIELDS}
+    summary["missing_meters"] = stats["missing_meters"]
+    summary["build_attempts"] = stats["build_attempts"]
+    summary["built_at"] = stats["built_at"]
+    return jsonify(ok=True, month=month, summary=summary)
 
 
 @bp.post("/api/import")
